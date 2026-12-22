@@ -1,0 +1,1506 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  runApp(const LgKumandaApp());
+}
+
+class LgKumandaApp extends StatelessWidget {
+  const LgKumandaApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'LG UJ630V Kumanda',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFFA50034),
+          brightness: Brightness.dark,
+        ),
+        scaffoldBackgroundColor: const Color(0xFF0F1115),
+      ),
+      home: const KumandaAnaSayfa(),
+    );
+  }
+}
+
+/// Ek paket gerektirmeden UDP üzerinden Wake-on-LAN (Magic Packet) gönderir.
+class WakeOnLan {
+  static List<int>? parseMac(String raw) {
+    final cleaned = raw.trim().replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
+    if (cleaned.length != 12) return null;
+    final bytes = <int>[];
+    for (var i = 0; i < 12; i += 2) {
+      bytes.add(int.parse(cleaned.substring(i, i + 2), radix: 16));
+    }
+    return bytes;
+  }
+
+  static Future<bool> send(String macAddress, {String? tvIp}) async {
+    final macBytes = parseMac(macAddress);
+    if (macBytes == null) return false;
+
+    final packet = <int>[
+      ...List<int>.filled(6, 0xFF),
+      for (var i = 0; i < 16; i++) ...macBytes,
+    ];
+
+    final targets = <String>{'255.255.255.255'};
+    if (tvIp != null && tvIp.isNotEmpty) {
+      final parts = tvIp.split('.');
+      if (parts.length == 4) {
+        targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+      }
+    }
+
+    RawDatagramSocket? socket;
+    try {
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket.broadcastEnabled = true;
+
+      for (final target in targets) {
+        final addr = InternetAddress(target);
+        for (final port in [9, 7]) {
+          socket.send(packet, addr, port);
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      socket?.close();
+    }
+  }
+}
+
+/// LG webOS TV (UJ630V / webOS 3.5+) SSAP WebSocket istemcisi.
+class LgWebOsClient {
+  WebSocket? _mainSocket;
+  WebSocket? _pointerSocket;
+  StreamSubscription? _mainSub;
+  int _msgId = 0;
+  final Map<String, Completer<Map<String, dynamic>>> _pending = {};
+
+  String? clientKey;
+  bool isConnected = false;
+  bool isMuted = false;
+  int? currentVolume;
+
+  final void Function(String durum, bool bagli) onStatusChanged;
+  final void Function(int? ses, bool sessiz) onAudioChanged;
+
+  LgWebOsClient({
+    required this.onStatusChanged,
+    required this.onAudioChanged,
+  });
+
+  String _nextId() => 'req_${++_msgId}';
+
+  Future<WebSocket> _openSocket(String url) async {
+    if (url.startsWith('wss://')) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 4)
+        ..badCertificateCallback = (cert, host, port) => true;
+      return WebSocket.connect(url, customClient: client)
+          .timeout(const Duration(seconds: 5));
+    }
+    return WebSocket.connect(url).timeout(const Duration(seconds: 4));
+  }
+
+  Future<void> connect(String ip, {String? savedKey}) async {
+    await disconnect(silent: true);
+    clientKey = savedKey;
+    onStatusChanged('Bağlanıyor...', false);
+
+    final urls = [
+      'ws://$ip:3000',
+      'wss://$ip:3001',
+    ];
+
+    WebSocket? ws;
+    for (final url in urls) {
+      try {
+        ws = await _openSocket(url);
+        break;
+      } catch (_) {
+        // 3000 başarısız olursa otomatik olarak 3001 WSS denenir.
+      }
+    }
+
+    if (ws == null) {
+      onStatusChanged('Bağlanamadı (IP ve Wi-Fi kontrol edin)', false);
+      return;
+    }
+
+    _mainSocket = ws;
+    _mainSub = ws.listen(
+      _onMessage,
+      onDone: () {
+        isConnected = false;
+        _pointerSocket?.close();
+        _pointerSocket = null;
+        onStatusChanged('Bağlantı kesildi', false);
+      },
+      onError: (_) {
+        isConnected = false;
+        onStatusChanged('Bağlantı hatası', false);
+      },
+    );
+
+    _sendRegister();
+  }
+
+  void _sendRegister() {
+    final payload = <String, dynamic>{
+      'forcePairing': false,
+      'pairingType': 'PROMPT',
+      if (clientKey != null && clientKey!.isNotEmpty) 'client-key': clientKey,
+      'manifest': {
+        'manifestVersion': 1,
+        'appVersion': '1.0',
+        'signed': {
+          'created': '20140509',
+          'appId': 'com.lge.test',
+          'vendorId': 'com.lge',
+          'localizedAppNames': {'': 'LG Kumanda'},
+          'localizedVendorNames': {'': 'LG Electronics'},
+          'permissions': [
+            'TEST_SECURE',
+            'CONTROL_INPUT_TEXT',
+            'CONTROL_MOUSE_AND_KEYBOARD',
+            'READ_INSTALLED_APPS',
+            'READ_LGE_SDX',
+            'READ_NOTIFICATIONS',
+            'SEARCH',
+            'WRITE_SETTINGS',
+            'WRITE_NOTIFICATION_ALERT',
+            'CONTROL_POWER',
+            'READ_CURRENT_CHANNEL',
+            'READ_RUNNING_APPS',
+            'READ_UPDATE_INFO',
+            'UPDATE_FROM_REMOTE_APP',
+            'READ_LGE_TV_INPUT_EVENTS',
+            'READ_TV_CURRENT_TIME',
+          ],
+        },
+        'permissions': [
+          'LAUNCH',
+          'LAUNCH_WEBAPP',
+          'APP_TO_APP',
+          'CLOSE',
+          'TEST_OPEN',
+          'TEST_PROTECTED',
+          'CONTROL_AUDIO',
+          'CONTROL_DISPLAY',
+          'CONTROL_INPUT_JOYSTICK',
+          'CONTROL_INPUT_MEDIA_RECORDING',
+          'CONTROL_INPUT_MEDIA_PLAYBACK',
+          'CONTROL_INPUT_TV',
+          'CONTROL_POWER',
+          'READ_APP_STATUS',
+          'READ_CURRENT_CHANNEL',
+          'READ_INPUT_DEVICE_LIST',
+          'READ_NETWORK_STATE',
+          'READ_RUNNING_APPS',
+          'READ_TV_CHANNEL_LIST',
+          'WRITE_NOTIFICATION_TOAST',
+          'READ_POWER_STATE',
+          'READ_COUNTRY_INFO',
+          'CONTROL_INPUT_TEXT',
+          'CONTROL_MOUSE_AND_KEYBOARD',
+        ],
+      },
+    };
+
+    _mainSocket?.add(jsonEncode({
+      'id': _nextId(),
+      'type': 'register',
+      'payload': payload,
+    }));
+  }
+
+  Future<void> _onMessage(dynamic raw) async {
+    if (raw is! String) return;
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return;
+    }
+
+    final type = data['type'] as String?;
+    final id = data['id'] as String?;
+    final payload = (data['payload'] as Map<String, dynamic>?) ?? {};
+
+    if (type == 'registered') {
+      final newKey = payload['client-key'] as String?;
+      if (newKey != null && newKey.isNotEmpty) {
+        clientKey = newKey;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('lg_client_key', newKey);
+      }
+      isConnected = true;
+      onStatusChanged('Bağlı', true);
+      await _initPointerSocket();
+      _subscribeAudio();
+      return;
+    }
+
+    if (type == 'response' && payload['pairingType'] == 'PROMPT') {
+      onStatusChanged('TV ekranında "İzin Ver" onayını verin...', false);
+      return;
+    }
+
+    if (type == 'error') {
+      final errorText = data['error']?.toString() ?? 'Hata';
+      if (!isConnected) {
+        onStatusChanged('Reddedildi: $errorText', false);
+      }
+    }
+
+    if (id == 'audio_sub') {
+      final vol = payload['volume'];
+      final mute = payload['muted'];
+      if (vol is int && vol >= 0) currentVolume = vol;
+      if (mute is bool) isMuted = mute;
+      onAudioChanged(currentVolume, isMuted);
+    }
+
+    if (id != null && _pending.containsKey(id)) {
+      _pending.remove(id)?.complete(data);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _request(
+    String uri, {
+    Map<String, dynamic>? payload,
+    String? customId,
+  }) async {
+    if (_mainSocket == null || !isConnected) return null;
+    final id = customId ?? _nextId();
+    final completer = Completer<Map<String, dynamic>>();
+    _pending[id] = completer;
+
+    _mainSocket!.add(jsonEncode({
+      'id': id,
+      'type': 'request',
+      'uri': uri,
+      if (payload != null) 'payload': payload,
+    }));
+
+    return completer.future.timeout(
+      const Duration(seconds: 4),
+      onTimeout: () {
+        _pending.remove(id);
+        return <String, dynamic>{};
+      },
+    );
+  }
+
+  void _subscribeAudio() {
+    if (_mainSocket == null || !isConnected) return;
+    _mainSocket!.add(jsonEncode({
+      'id': 'audio_sub',
+      'type': 'subscribe',
+      'uri': 'ssap://audio/getVolume',
+    }));
+  }
+
+  Future<void> _initPointerSocket() async {
+    final res = await _request(
+      'ssap://com.webos.service.networkinput/getPointerInputSocket',
+    );
+    final path = res?['payload']?['socketPath'] as String?;
+    if (path == null || path.isEmpty) return;
+
+    try {
+      _pointerSocket?.close();
+      _pointerSocket = await _openSocket(path);
+    } catch (_) {
+      // Touchpad soketi açılamazsa diğer tuşlar çalışmaya devam eder.
+    }
+  }
+
+  // --- Touchpad / İmleç ---
+  void sendMove(double dx, double dy) {
+    final s = _pointerSocket;
+    if (s == null) return;
+    final ix = dx.round();
+    final iy = dy.round();
+    if (ix == 0 && iy == 0) return;
+    s.add('type:move\ndx:$ix\ndy:$iy\ndown:0\n\n');
+  }
+
+  void sendClick() {
+    final s = _pointerSocket;
+    if (s != null) {
+      s.add('type:click\n\n');
+    } else {
+      sendButton('ENTER');
+    }
+  }
+
+  void sendScroll(double dy) {
+    final s = _pointerSocket;
+    if (s == null) return;
+    s.add('type:scroll\ndx:0\ndy:${dy.round()}\n\n');
+  }
+
+  // --- Tuşlar ---
+  void sendButton(String name) {
+    final s = _pointerSocket;
+    if (s != null) {
+      s.add('type:button\nname:$name\n\n');
+    }
+  }
+
+  // --- Ses & Kanal & Güç ---
+  void volumeUp() => _request('ssap://audio/volumeUp');
+  void volumeDown() => _request('ssap://audio/volumeDown');
+  void toggleMute() {
+    isMuted = !isMuted;
+    _request('ssap://audio/setMute', payload: {'mute': isMuted});
+    onAudioChanged(currentVolume, isMuted);
+  }
+
+  void channelUp() => _request('ssap://tv/channelUp');
+  void channelDown() => _request('ssap://tv/channelDown');
+  void powerOff() => _request('ssap://system/turnOff');
+
+  // --- Uygulama Başlatıcı (Netflix, YouTube, Prime, Tarayıcı vb.) ---
+  void launchApp(String appId) {
+    _request('ssap://system.launcher/launch', payload: {'id': appId});
+  }
+
+  Future<List<Map<String, dynamic>>> getInstalledApps() async {
+    final res = await _request('ssap://com.webos.applicationManager/listLaunchPoints');
+    final points = res?['payload']?['launchPoints'];
+    if (points is List) {
+      return points.cast<Map<String, dynamic>>();
+    }
+    return [];
+  }
+
+  // --- Medya ---
+  void play() => _request('ssap://media.controls/play');
+  void pause() => _request('ssap://media.controls/pause');
+  void stop() => _request('ssap://media.controls/stop');
+  void rewind() => _request('ssap://media.controls/rewind');
+  void fastForward() => _request('ssap://media.controls/fastForward');
+
+  // --- Klavye ---
+  void insertText(String text) {
+    if (text.isEmpty) return;
+    _request(
+      'ssap://com.webos.service.ime/insertText',
+      payload: {'text': text, 'replace': 0},
+    );
+  }
+
+  void sendEnter() => _request('ssap://com.webos.service.ime/sendEnterKey');
+  void deleteChar({int count = 1}) => _request(
+        'ssap://com.webos.service.ime/deleteCharacters',
+        payload: {'count': count},
+      );
+
+  // --- Harici Girişler (HDMI / TV) ---
+  Future<List<Map<String, dynamic>>> getInputs() async {
+    final res = await _request('ssap://tv/getExternalInputList');
+    final devices = res?['payload']?['devices'];
+    if (devices is List) {
+      return devices.cast<Map<String, dynamic>>();
+    }
+    return [];
+  }
+
+  void switchInput(String inputId) {
+    _request('ssap://tv/switchInput', payload: {'inputId': inputId});
+  }
+
+  Future<void> disconnect({bool silent = false}) async {
+    await _mainSub?.cancel();
+    _mainSub = null;
+    await _pointerSocket?.close();
+    _pointerSocket = null;
+    await _mainSocket?.close();
+    _mainSocket = null;
+    isConnected = false;
+    _pending.clear();
+    if (!silent) {
+      onStatusChanged('Bağlı değil', false);
+    }
+  }
+}
+
+enum _KontrolModu { touchpad, dpad, rakam }
+
+class KumandaAnaSayfa extends StatefulWidget {
+  const KumandaAnaSayfa({super.key});
+
+  @override
+  State<KumandaAnaSayfa> createState() => _KumandaAnaSayfaState();
+}
+
+class _KumandaAnaSayfaState extends State<KumandaAnaSayfa> {
+  late final LgWebOsClient _client;
+  final TextEditingController _klavyeController = TextEditingController();
+  final FocusNode _klavyeFocus = FocusNode();
+
+  String _tvIp = '';
+  String _tvMac = '';
+  String _durum = 'TV IP adresi girin';
+  bool _bagli = false;
+  int? _sesSeviyesi;
+  bool _sessiz = false;
+  _KontrolModu _mod = _KontrolModu.touchpad;
+  double _hassasiyet = 1.6;
+
+  @override
+  void initState() {
+    super.initState();
+    _client = LgWebOsClient(
+      onStatusChanged: (durum, bagli) {
+        if (!mounted) return;
+        setState(() {
+          _durum = durum;
+          _bagli = bagli;
+        });
+      },
+      onAudioChanged: (ses, sessiz) {
+        if (!mounted) return;
+        setState(() {
+          _sesSeviyesi = ses;
+          _sessiz = sessiz;
+        });
+      },
+    );
+    _kayitliBilgileriYukle();
+  }
+
+  Future<void> _kayitliBilgileriYukle() async {
+    final prefs = await SharedPreferences.getInstance();
+    final ip = prefs.getString('lg_tv_ip') ?? '';
+    final mac = prefs.getString('lg_tv_mac') ?? '';
+    final key = prefs.getString('lg_client_key');
+    if (mounted) {
+      setState(() {
+        _tvIp = ip;
+        _tvMac = mac;
+      });
+    }
+    if (ip.isNotEmpty) {
+      await _client.connect(ip, savedKey: key);
+    } else if (mounted) {
+      Future.microtask(_ipDiyalogAc);
+    }
+  }
+
+  void _titresim() => HapticFeedback.lightImpact();
+
+  void _mesajGoster(String metin) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(metin),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<void> _gucTusuBasildi() async {
+    _titresim();
+    if (_bagli) {
+      _client.powerOff();
+      _mesajGoster('Televizyon kapatılıyor...');
+      return;
+    }
+
+    if (_tvMac.isEmpty) {
+      _mesajGoster('TV\'yi açmak için Wi-Fi ayarından MAC adresini girin.');
+      await _ipDiyalogAc();
+      return;
+    }
+
+    final gonderildi = await WakeOnLan.send(_tvMac, tvIp: _tvIp);
+    if (!gonderildi) {
+      _mesajGoster('Geçersiz MAC adresi veya ağ hatası.');
+      return;
+    }
+
+    _mesajGoster('TV açma sinyali (Wake-on-LAN) gönderildi. Bağlanılıyor...');
+    if (_tvIp.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final key = prefs.getString('lg_client_key');
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted && !_bagli) {
+          _client.connect(_tvIp, savedKey: key);
+        }
+      });
+    }
+  }
+
+  Future<void> _ipDiyalogAc() async {
+    final ipController = TextEditingController(
+      text: _tvIp.isNotEmpty ? _tvIp : '192.168.1.',
+    );
+    final macController = TextEditingController(text: _tvMac);
+    final prefs = await SharedPreferences.getInstance();
+
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('LG UJ630V Bağlantısı'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'TV ve telefon aynı Wi-Fi ağında olmalıdır.\n'
+                  'IP ve MAC adresini TV\'de Ayarlar > Ağ > Wi-Fi Bağlantısı bölümünden görebilirsiniz.',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ipController,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  autofocus: _tvIp.isEmpty,
+                  decoration: const InputDecoration(
+                    labelText: 'TV IP Adresi',
+                    hintText: 'Örn. 192.168.1.42',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: macController,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(
+                    labelText: 'TV MAC Adresi (Wake-on-LAN için)',
+                    hintText: 'Örn. AA:BB:CC:DD:EE:FF',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Text('Touchpad Hızı'),
+                    Expanded(
+                      child: Slider(
+                        value: _hassasiyet,
+                        min: 0.8,
+                        max: 3.0,
+                        onChanged: (v) {
+                          setDialogState(() => _hassasiyet = v);
+                          setState(() => _hassasiyet = v);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            if (_bagli)
+              TextButton(
+                onPressed: () {
+                  _client.disconnect();
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Kes'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('İptal'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final girilenIp = ipController.text.trim();
+                final girilenMac = macController.text.trim();
+                setState(() {
+                  _tvIp = girilenIp;
+                  _tvMac = girilenMac;
+                });
+                await prefs.setString('lg_tv_ip', girilenIp);
+                await prefs.setString('lg_tv_mac', girilenMac);
+                final savedKey = prefs.getString('lg_client_key');
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (girilenIp.isNotEmpty) {
+                  await _client.connect(girilenIp, savedKey: savedKey);
+                }
+              },
+              child: const Text('Kaydet & Bağlan'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _uygulamaListesiAc() async {
+    if (!_bagli) {
+      _mesajGoster('Önce televizyona bağlanın.');
+      return;
+    }
+    final apps = await _client.getInstalledApps();
+    if (!mounted) return;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.55,
+        maxChildSize: 0.85,
+        builder: (_, scrollController) => Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'TV Uygulamaları',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+            Expanded(
+              child: apps.isEmpty
+                  ? const Center(child: Text('Uygulama listesi alınamadı.'))
+                  : ListView.builder(
+                      controller: scrollController,
+                      itemCount: apps.length,
+                      itemBuilder: (_, index) {
+                        final app = apps[index];
+                        final title = app['title']?.toString() ?? 'Uygulama';
+                        final id = app['id']?.toString() ?? '';
+                        return ListTile(
+                          leading: const Icon(Icons.apps),
+                          title: Text(title),
+                          subtitle: Text(
+                            id,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          onTap: () {
+                            _titresim();
+                            _client.launchApp(id);
+                            Navigator.pop(ctx);
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _kaynakSeciciAc() async {
+    if (!_bagli) {
+      _mesajGoster('Önce televizyona bağlanın.');
+      return;
+    }
+    final inputs = await _client.getInputs();
+    if (!mounted) return;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'Giriş Kaynağı Seç',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+            if (inputs.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(20),
+                child: Text('Harici giriş bulunamadı.'),
+              )
+            else
+              ...inputs.map((inp) {
+                final id = inp['id']?.toString() ?? '';
+                final label = inp['label']?.toString() ?? id;
+                final connected = inp['connected'] == true;
+                return ListTile(
+                  leading: Icon(
+                    connected ? Icons.cable : Icons.input,
+                    color: connected ? Colors.greenAccent : null,
+                  ),
+                  title: Text(label),
+                  subtitle: Text(connected ? 'Bağlı' : id),
+                  onTap: () {
+                    _client.switchInput(id);
+                    Navigator.pop(ctx);
+                  },
+                );
+              }),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _metinGonder() {
+    final text = _klavyeController.text;
+    if (text.isNotEmpty) {
+      _client.insertText(text);
+      _klavyeController.clear();
+    }
+    _titresim();
+  }
+
+  @override
+  void dispose() {
+    _client.disconnect(silent: true);
+    _klavyeController.dispose();
+    _klavyeFocus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final renkler = Theme.of(context).colorScheme;
+
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF161920),
+        titleSpacing: 12,
+        title: InkWell(
+          onTap: _ipDiyalogAc,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.circle,
+                  size: 10,
+                  color: _bagli ? Colors.greenAccent : Colors.orangeAccent,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _tvIp.isEmpty ? 'LG UJ630V' : _tvIp,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        _durum,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: renkler.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'TV Ayarları / MAC / Bağlan',
+            icon: const Icon(Icons.wifi),
+            onPressed: _ipDiyalogAc,
+          ),
+          IconButton(
+            tooltip: _bagli
+                ? 'Televizyonu Kapat'
+                : 'Televizyonu Aç (Wake-on-LAN)',
+            icon: Icon(
+              Icons.power_settings_new,
+              color: _bagli ? const Color(0xFFFF5A79) : Colors.greenAccent,
+            ),
+            onPressed: _gucTusuBasildi,
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Klavye Barı
+            Container(
+              color: const Color(0xFF161920),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _klavyeController,
+                      focusNode: _klavyeFocus,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) {
+                        _metinGonder();
+                        _client.sendEnter();
+                      },
+                      decoration: InputDecoration(
+                        hintText: 'TV klavyesine yaz...',
+                        prefixIcon: const Icon(Icons.keyboard, size: 20),
+                        isDense: true,
+                        filled: true,
+                        fillColor: const Color(0xFF232732),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton.filledTonal(
+                    tooltip: 'Sil',
+                    icon: const Icon(Icons.backspace_outlined, size: 18),
+                    onPressed: () {
+                      _titresim();
+                      _client.deleteChar();
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton.filled(
+                    tooltip: 'Gönder',
+                    icon: const Icon(Icons.send, size: 18),
+                    onPressed: _metinGonder,
+                  ),
+                ],
+              ),
+            ),
+
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+                child: Column(
+                  children: [
+                    // Mod Seçici: Touchpad / D-Pad / Rakamlar
+                    SegmentedButton<_KontrolModu>(
+                      segments: const [
+                        ButtonSegment(
+                          value: _KontrolModu.touchpad,
+                          icon: Icon(Icons.touch_app, size: 18),
+                          label: Text('Touchpad'),
+                        ),
+                        ButtonSegment(
+                          value: _KontrolModu.dpad,
+                          icon: Icon(Icons.gamepad, size: 18),
+                          label: Text('Yön'),
+                        ),
+                        ButtonSegment(
+                          value: _KontrolModu.rakam,
+                          icon: Icon(Icons.dialpad, size: 18),
+                          label: Text('123'),
+                        ),
+                      ],
+                      selected: {_mod},
+                      onSelectionChanged: (secim) {
+                        _titresim();
+                        setState(() => _mod = secim.first);
+                      },
+                    ),
+                    const SizedBox(height: 10),
+
+                    // Ana Kontrol Alanı (Touchpad / D-Pad / Numpad)
+                    Expanded(
+                      child: switch (_mod) {
+                        _KontrolModu.touchpad => _buildTouchpad(),
+                        _KontrolModu.dpad => _buildDPad(),
+                        _KontrolModu.rakam => _buildNumpad(),
+                      },
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    // Hızlı Uygulama Kısayolları (Netflix, YouTube, Prime, Tümü)
+                    Row(
+                      children: [
+                        _UygulamaButonu(
+                          etiket: 'NETFLIX',
+                          renk: const Color(0xFFE50914),
+                          onTap: () => _uygulamaAc('netflix'),
+                        ),
+                        const SizedBox(width: 6),
+                        _UygulamaButonu(
+                          etiket: 'YouTube',
+                          renk: const Color(0xFFFF0033),
+                          onTap: () => _uygulamaAc('youtube.leanback.v4'),
+                        ),
+                        const SizedBox(width: 6),
+                        _UygulamaButonu(
+                          etiket: 'Prime',
+                          renk: const Color(0xFF00A8E1),
+                          onTap: () => _uygulamaAc('amazon'),
+                        ),
+                        const SizedBox(width: 6),
+                        _UygulamaButonu(
+                          etiket: 'Tümü',
+                          renk: const Color(0xFF2E3444),
+                          onTap: _uygulamaListesiAc,
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    // Fonksiyon Tuşları
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _MiniTus(
+                          ikon: Icons.arrow_back,
+                          etiket: 'Geri',
+                          onTap: () => _tus('BACK'),
+                        ),
+                        _MiniTus(
+                          ikon: Icons.home,
+                          etiket: 'Ana',
+                          onTap: () => _tus('HOME'),
+                        ),
+                        _MiniTus(
+                          ikon: Icons.settings,
+                          etiket: 'Ayar',
+                          onTap: () => _tus('MENU'),
+                        ),
+                        _MiniTus(
+                          ikon: Icons.input,
+                          etiket: 'Kaynak',
+                          onTap: _kaynakSeciciAc,
+                        ),
+                        _MiniTus(
+                          ikon: Icons.info_outline,
+                          etiket: 'Bilgi',
+                          onTap: () => _tus('INFO'),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    // Ses / Mute / Kanal Blokları
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _DikeyKumandaKolu(
+                            ustLabel: '+',
+                            altLabel: '−',
+                            baslik: _sesSeviyesi != null
+                                ? 'SES $_sesSeviyesi'
+                                : 'SES',
+                            onUst: () {
+                              _titresim();
+                              _client.volumeUp();
+                            },
+                            onAlt: () {
+                              _titresim();
+                              _client.volumeDown();
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Column(
+                          children: [
+                            IconButton.filledTonal(
+                              style: IconButton.styleFrom(
+                                minimumSize: const Size(56, 52),
+                                backgroundColor: _sessiz
+                                    ? const Color(0xFFA50034)
+                                    : const Color(0xFF232732),
+                              ),
+                              tooltip: 'Sessiz',
+                              icon: Icon(
+                                _sessiz ? Icons.volume_off : Icons.volume_up,
+                              ),
+                              onPressed: () {
+                                _titresim();
+                                _client.toggleMute();
+                              },
+                            ),
+                            const SizedBox(height: 6),
+                            IconButton.filledTonal(
+                              style: IconButton.styleFrom(
+                                minimumSize: const Size(56, 40),
+                                backgroundColor: const Color(0xFF232732),
+                              ),
+                              tooltip: 'Çıkış',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () => _tus('EXIT'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _DikeyKumandaKolu(
+                            ustLabel: '▲',
+                            altLabel: '▼',
+                            baslik: 'KANAL',
+                            onUst: () {
+                              _titresim();
+                              _client.channelUp();
+                            },
+                            onAlt: () {
+                              _titresim();
+                              _client.channelDown();
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    // Medya Tuşları
+                    Container(
+                      padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1A1D26),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.fast_rewind),
+                            onPressed: () {
+                              _titresim();
+                              _client.rewind();
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.play_arrow),
+                            onPressed: () {
+                              _titresim();
+                              _client.play();
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.pause),
+                            onPressed: () {
+                              _titresim();
+                              _client.pause();
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.stop),
+                            onPressed: () {
+                              _titresim();
+                              _client.stop();
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.fast_forward),
+                            onPressed: () {
+                              _titresim();
+                              _client.fastForward();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // Renkli Tuşlar (LG Smart TV menüleri için)
+                    Row(
+                      children: [
+                        _RenkliTus(
+                          color: const Color(0xFFE53935),
+                          onTap: () => _tus('RED'),
+                        ),
+                        const SizedBox(width: 8),
+                        _RenkliTus(
+                          color: const Color(0xFF43A047),
+                          onTap: () => _tus('GREEN'),
+                        ),
+                        const SizedBox(width: 8),
+                        _RenkliTus(
+                          color: const Color(0xFFFDD835),
+                          onTap: () => _tus('YELLOW'),
+                        ),
+                        const SizedBox(width: 8),
+                        _RenkliTus(
+                          color: const Color(0xFF1E88E5),
+                          onTap: () => _tus('BLUE'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _tus(String name) {
+    _titresim();
+    _client.sendButton(name);
+  }
+
+  void _uygulamaAc(String appId) {
+    _titresim();
+    if (!_bagli) {
+      _mesajGoster('Önce televizyona bağlanın.');
+      return;
+    }
+    _client.launchApp(appId);
+  }
+
+  Widget _buildTouchpad() {
+    return Row(
+      children: [
+        Expanded(
+          child: GestureDetector(
+            onPanUpdate: (details) {
+              _client.sendMove(
+                details.delta.dx * _hassasiyet,
+                details.delta.dy * _hassasiyet,
+              );
+            },
+            onTap: () {
+              _titresim();
+              _client.sendClick();
+            },
+            child: Container(
+              decoration: BoxDecoration(
+                color: const Color(0xFF1C202B),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: _bagli
+                      ? const Color(0xFF3A4256)
+                      : const Color(0xFF282C37),
+                  width: 1.5,
+                ),
+              ),
+              child: const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.swipe, size: 34, color: Colors.white38),
+                    SizedBox(height: 6),
+                    Text(
+                      'İmleç için kaydır • Tıkla',
+                      style: TextStyle(color: Colors.white38, fontSize: 13),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        GestureDetector(
+          onVerticalDragUpdate: (details) {
+            _client.sendScroll(-details.delta.dy * 1.8);
+          },
+          child: Container(
+            width: 34,
+            decoration: BoxDecoration(
+              color: const Color(0xFF1A1E28),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFF2E3444)),
+            ),
+            child: const Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.keyboard_arrow_up, size: 18, color: Colors.white38),
+                SizedBox(height: 10),
+                RotatedBox(
+                  quarterTurns: 3,
+                  child: Text(
+                    'KAYDIR',
+                    style: TextStyle(
+                      fontSize: 10,
+                      letterSpacing: 1.5,
+                      color: Colors.white38,
+                    ),
+                  ),
+                ),
+                SizedBox(height: 10),
+                Icon(Icons.keyboard_arrow_down, size: 18, color: Colors.white38),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDPad() {
+    return Center(
+      child: AspectRatio(
+        aspectRatio: 1,
+        child: Container(
+          decoration: const BoxDecoration(
+            shape: BoxShape.circle,
+            color: Color(0xFF1C202B),
+          ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned(
+                top: 6,
+                child: IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.keyboard_arrow_up),
+                  onPressed: () => _tus('UP'),
+                ),
+              ),
+              Positioned(
+                bottom: 6,
+                child: IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.keyboard_arrow_down),
+                  onPressed: () => _tus('DOWN'),
+                ),
+              ),
+              Positioned(
+                left: 6,
+                child: IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.keyboard_arrow_left),
+                  onPressed: () => _tus('LEFT'),
+                ),
+              ),
+              Positioned(
+                right: 6,
+                child: IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.keyboard_arrow_right),
+                  onPressed: () => _tus('RIGHT'),
+                ),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  shape: const CircleBorder(),
+                  minimumSize: const Size(74, 74),
+                ),
+                onPressed: () => _tus('ENTER'),
+                child: const Text(
+                  'OK',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNumpad() {
+    final sayilar = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'ENTER'];
+    return GridView.count(
+      crossAxisCount: 3,
+      mainAxisSpacing: 6,
+      crossAxisSpacing: 6,
+      childAspectRatio: 2.3,
+      physics: const NeverScrollableScrollPhysics(),
+      children: sayilar.map((s) {
+        if (s.isEmpty) return const SizedBox.shrink();
+        final isEnter = s == 'ENTER';
+        return FilledButton.tonal(
+          style: FilledButton.styleFrom(
+            backgroundColor:
+                isEnter ? const Color(0xFFA50034) : const Color(0xFF1E222E),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          onPressed: () => _tus(s),
+          child: Text(
+            isEnter ? 'OK' : s,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          ),
+        );
+      }).toList(),
+    );
+  }
+}
+
+class _UygulamaButonu extends StatelessWidget {
+  final String etiket;
+  final Color renk;
+  final VoidCallback onTap;
+
+  const _UygulamaButonu({
+    required this.etiket,
+    required this.renk,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          height: 36,
+          decoration: BoxDecoration(
+            color: renk,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            etiket,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 0.4,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniTus extends StatelessWidget {
+  final IconData ikon;
+  final String etiket;
+  final VoidCallback onTap;
+
+  const _MiniTus({
+    required this.ikon,
+    required this.etiket,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        width: 60,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1E222E),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          children: [
+            Icon(ikon, size: 19),
+            const SizedBox(height: 2),
+            Text(etiket, style: const TextStyle(fontSize: 11)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DikeyKumandaKolu extends StatelessWidget {
+  final String ustLabel;
+  final String altLabel;
+  final String baslik;
+  final VoidCallback onUst;
+  final VoidCallback onAlt;
+
+  const _DikeyKumandaKolu({
+    required this.ustLabel,
+    required this.altLabel,
+    required this.baslik,
+    required this.onUst,
+    required this.onAlt,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 98,
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E222E),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        children: [
+          Expanded(
+            child: InkWell(
+              onTap: onUst,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+              child: Center(
+                child: Text(
+                  ustLabel,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Text(
+            baslik,
+            style: const TextStyle(
+              fontSize: 10,
+              letterSpacing: 1.2,
+              color: Colors.white54,
+            ),
+          ),
+          Expanded(
+            child: InkWell(
+              onTap: onAlt,
+              borderRadius:
+                  const BorderRadius.vertical(bottom: Radius.circular(20)),
+              child: Center(
+                child: Text(
+                  altLabel,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RenkliTus extends StatelessWidget {
+  final Color color;
+  final VoidCallback onTap;
+
+  const _RenkliTus({required this.color, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          height: 12,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(8),
+          ),
+        ),
+      ),
+    );
+  }
+}
