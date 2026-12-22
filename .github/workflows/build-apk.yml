@@ -1,0 +1,65 @@
+name: Build LG UJ630V APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Java 17 kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Flutter kur
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Android projesini oluştur
+        run: |
+          flutter create --platforms=android --org com.kisisel.lgkumanda lg_uj630v_kumanda
+          cp lg_uj630v_main.dart lg_uj630v_kumanda/lib/main.dart
+          cp pubspec.yaml lg_uj630v_kumanda/pubspec.yaml
+
+      - name: AndroidManifest.xml izinlerini ekle
+        run: |
+          python3 - << 'EOF'
+          path = "lg_uj630v_kumanda/android/app/src/main/AndroidManifest.xml"
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
+          if "android.permission.INTERNET" not in content:
+              content = content.replace(
+                  "<application",
+                  '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
+                  1,
+              )
+          if "usesCleartextTraffic" not in content:
+              content = content.replace(
+                  "<application",
+                  '<application\n        android:usesCleartextTraffic="true"',
+                  1,
+              )
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          EOF
+
+      - name: APK derle
+        working-directory: lg_uj630v_kumanda
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: APK dosyasını yayınla
+        uses: actions/upload-artifact@v4
+        with:
+          name: lg-uj630v-kumanda-apk
+          path: lg_uj630v_kumanda/build/app/outputs/flutter-apk/app-release.apk
