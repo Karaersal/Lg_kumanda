@@ -1,4 +1,3 @@
-name: Build LG UJ630V APK
 
 on:
   workflow_dispatch:
@@ -27,7 +26,8 @@ jobs:
       - name: Android projesini oluştur
         run: |
           flutter create --platforms=android --org com.kisisel.lgkumanda lg_uj630v_kumanda
-          cp lg_uj630v_main.dart lg_uj630v_kumanda/lib/main.dart
+          # Repo kök dizinindeki dart dosyasını otomatik bulup lib/main.dart yap
+          find . -maxdepth 1 -name "*.dart" -exec cp {} lg_uj630v_kumanda/lib/main.dart \;
           cp pubspec.yaml lg_uj630v_kumanda/pubspec.yaml
 
       - name: AndroidManifest.xml izinlerini ekle
